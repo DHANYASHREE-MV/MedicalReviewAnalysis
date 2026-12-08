@@ -1046,7 +1046,7 @@ function AgentPlayground({ go, apiBaseUrl = API.baseUrl, role = "" }) {
         if (job.status === "done") { setResult(job.response); setProgress(null); break; }
         if (job.status === "error") throw new Error(pipelineErrorMessage(job.error?.detail, fallbackMessage));
         const partial = job.partial || {};
-        setProgress({ stage: job.stage, processed: partial.processed || 0, total: partial.reviews_found || 0 });
+        setProgress({ stage: job.stage, processed: partial.processed || 0, total: partial.reviews_found || 0, apifySeconds: job.stage === "retrieving" ? partial.apify_seconds : undefined });
         if (Array.isArray(partial.results) && partial.results.length) setResult({ ...partial, partial: true });
       }
     } catch (e) { setError(e.message || "Unable to start the review analysis."); }
@@ -1132,7 +1132,7 @@ function AgentPlayground({ go, apiBaseUrl = API.baseUrl, role = "" }) {
         <button type="button" className="btn pri" disabled={running} onClick={startHospitalReviewRun} style={{ minHeight: 44, padding: "10px 22px" }}>
           {running ? "Analysing reviews…" : "Retrieve reviews & analyse"}
         </button>
-        {running && <span className="small muted" role="status" aria-live="polite">{progress && PIPELINE_STAGE_TEXT[progress.stage] ? PIPELINE_STAGE_TEXT[progress.stage] : "Retrieving reviews and running Agents 1 → 3."}{progress?.total ? ` ${progress.processed || 0} of ${progress.total} reviews done.` : ""} This can take a few minutes; results appear below as each review finishes.</span>}
+        {running && <span className="small muted" role="status" aria-live="polite">{progress && PIPELINE_STAGE_TEXT[progress.stage] ? PIPELINE_STAGE_TEXT[progress.stage] : "Retrieving reviews and running Agents 1 → 3."}{progress?.apifySeconds ? ` Apify is still collecting reviews (${Math.floor(progress.apifySeconds / 60)} min ${progress.apifySeconds % 60} s).` : ""}{progress?.total ? ` ${progress.processed || 0} of ${progress.total} reviews done.` : ""} This can take a few minutes; results appear below as each review finishes.</span>}
       </div>
       {error && <div className="panel" role="alert" style={{ marginTop: 16, borderColor: "var(--crit)", color: "var(--crit)", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{error}</div>}
     </section>

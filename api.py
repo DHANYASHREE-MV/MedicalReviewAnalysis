@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import json
 import smtplib
 import requests
@@ -1264,8 +1265,24 @@ def _parse_relative_review_date(text_value):
     return datetime.utcnow() - timedelta(days=n * days_per)
 
 
-def _fetch_apify_reviews(query_or_url, hospital_name, target_count, time_range, debug):
-    """Retrieve reviews via an Apify actor instead of the in-browser Playwright scraper."""
+APIFY_MAX_WAIT_SECONDS = int(os.getenv("APIFY_MAX_WAIT_SECONDS", "600"))
+_APIFY_DONE = {"SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"}
+
+
+def _apify_call(method, path, **kw):
+    """One short Apify API request (each call returns within ~60 s; long runs are polled, not held open)."""
+    r = requests.request(method, f"https://api.apify.com/v2{path}", params={"token": APIFY_API_KEY, **kw.pop("params", {})},
+                         timeout=kw.pop("timeout", 90), **kw)
+    r.raise_for_status()
+    return r.json()
+
+
+def _fetch_apify_reviews(query_or_url, hospital_name, target_count, time_range, debug, on_progress=None):
+    """Retrieve reviews via an Apify actor instead of the in-browser Playwright scraper.
+
+    The run is started asynchronously and polled, so a slow scrape no longer hits a single
+    long HTTP read timeout. If the run is still going after APIFY_MAX_WAIT_SECONDS, the reviews
+    collected so far are used and the run is stopped."""
     if not APIFY_API_KEY:
         raise HTTPException(status_code=503, detail="APIFY_API_KEY is missing from the backend .env file.")
     cutoff = _time_range_cutoff(time_range)
@@ -1277,13 +1294,49 @@ def _fetch_apify_reviews(query_or_url, hospital_name, target_count, time_range, 
     if cutoff:
         run_input["reviewsStartDate"] = cutoff.strftime("%Y-%m-%d")
 
-    url = f"https://api.apify.com/v2/acts/{APIFY_GOOGLE_MAPS_ACTOR}/run-sync-get-dataset-items"
+    def tell(**info):
+        if on_progress:
+            try:
+                on_progress(**info)
+            except Exception:
+                pass
+
+    started = time.time()
     try:
-        resp = requests.post(url, params={"token": APIFY_API_KEY}, json=run_input, timeout=180)
-        resp.raise_for_status()
-        items = resp.json()
+        run = _apify_call("POST", f"/acts/{APIFY_GOOGLE_MAPS_ACTOR}/runs", json=run_input, params={"waitForFinish": 30})["data"]
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Apify review retrieval failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail=f"Apify could not start the review retrieval: {exc}") from exc
+    run_id, dataset_id = run.get("id"), run.get("defaultDatasetId")
+    debug["apify_run_id"] = run_id
+    status, timed_out = run.get("status"), False
+    while status not in _APIFY_DONE:
+        waited = int(time.time() - started)
+        if waited >= APIFY_MAX_WAIT_SECONDS:
+            timed_out = True
+            break
+        tell(apify_status=status, apify_seconds=waited)
+        try:
+            run = _apify_call("GET", f"/actor-runs/{run_id}", params={"waitForFinish": min(50, max(5, APIFY_MAX_WAIT_SECONDS - waited))})["data"]
+            status = run.get("status")
+        except Exception as exc:  # a dropped poll is retried until the deadline
+            print(f"Apify status check failed, retrying: {exc}")
+            time.sleep(5)
+    debug["apify_status"] = status
+    debug["apify_seconds"] = int(time.time() - started)
+    if status in {"FAILED", "ABORTED"} and not timed_out:
+        raise HTTPException(status_code=502, detail=f"Apify review retrieval {status.lower()}. Check the Google Maps link or name, then try again.")
+    try:
+        items = _apify_call("GET", f"/datasets/{dataset_id}/items", params={"clean": "true", "format": "json", "limit": max(target_count * 2, 50)})
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Apify review retrieval failed while downloading results: {exc}") from exc
+    if timed_out:
+        debug["apify_partial"] = True
+        try:
+            _apify_call("POST", f"/actor-runs/{run_id}/abort", timeout=30)
+        except Exception:
+            pass
+        if not items:
+            raise HTTPException(status_code=504, detail=f"Apify did not return reviews within {APIFY_MAX_WAIT_SECONDS // 60} minutes. Try fewer reviews or a direct Google Maps link.")
 
     if isinstance(items, list):
         # Some Google Maps actors return places with a nested "reviews" list; flatten those.
@@ -1491,7 +1544,8 @@ def _run_hospital_pipeline_core(payload: HospitalPipelineRequest, progress=None)
     if use_apify:
         apify_query = raw_input if is_maps_url else maps_query
         try:
-            reviews = _fetch_apify_reviews(apify_query, hospital_name, target_count, time_range, debug)
+            reviews = _fetch_apify_reviews(apify_query, hospital_name, target_count, time_range, debug,
+                                           on_progress=lambda **i: report("retrieving", **i))
         except HTTPException:
             raise
         except Exception as exc:
